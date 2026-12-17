@@ -1,16 +1,19 @@
-"""Inspect shared SCSI LUNs on the workers and in Windows guests."""
+"""WSFC guest setup and shared SCSI LUN checks."""
 
 from __future__ import annotations
 
 from json import loads
-from re import search
+from re import findall, search
 from typing import TYPE_CHECKING, Any
 
+from kubernetes.utils.quantity import parse_quantity
 from ocp_resources.node import Node
+from timeout_sampler import TimeoutSampler
 
 from tests.storage.wsfc.constants import (
     BLOCK_DEVICE_NUMBER_COMMAND,
     BLOCK_DEVICE_NUMBER_SEPARATOR,
+    DOMAIN_NETBIOS,
     HEALTHY_ISCSI_PATH,
     ISCSID_STATUS_COMMAND,
     LIBVIRT_USER_DISK_ALIAS_PREFIX,
@@ -24,16 +27,22 @@ from tests.storage.wsfc.constants import (
     MULTIPATH_UUID_COMMAND,
     MULTIPATH_UUID_PREFIX,
     MULTIPATHD_STATUS_COMMAND,
+    READ_KEYS_COMMAND,
+    READ_RESERVATION_COMMAND,
+    REGISTERED_KEY_PATTERN,
+    RESERVATION_KEY_PATTERN,
     SHARED_DISK_CACHE,
     SHARED_DISK_ERROR_POLICY,
     SYSTEMD_ACTIVE_STATE,
     VIRT_LAUNCHER_COMPUTE_CONTAINER,
     WINDOWS_LUN_INVENTORY_SCRIPT,
 )
+from utilities.constants.images import OS_FLAVOR_WINDOWS
 from utilities.constants.storage import HOTPLUG_DISK_SCSI_BUS
+from utilities.constants.timeouts import TIMEOUT_10MIN, TIMEOUT_10SEC, TIMEOUT_30MIN
 from utilities.constants.virt import DV_DISK
 from utilities.infra import ExecCommandOnPod
-from utilities.virt import VirtualMachineForTests
+from utilities.virt import VirtualMachineForTests, guest_reboot, wait_for_running_vm
 from utilities.windows import run_powershell_commands
 
 if TYPE_CHECKING:
@@ -229,3 +238,72 @@ def windows_lun_ids(vm: VirtualMachineForTests, lun_sizes: dict[str, int]) -> di
         identities[name] = identity
     assert len(set(identities.values())) == len(lun_sizes), f"{vm.name}: shared LUN identities must be distinct"
     return identities
+
+
+def shared_windows_lun_ids(vms: list[VirtualMachineForTests], shared_iscsi_luns: dict[str, str]) -> dict[str, str]:
+    """Verify that all guests see the same shared disks.
+
+    Args:
+        vms: Windows guests with the shared LUNs attached.
+        shared_iscsi_luns: PVC names and requested capacities.
+
+    Returns:
+        Windows disk identity for each PVC, verified on every guest.
+    """
+    lun_sizes = {name: int(parse_quantity(quantity=size)) for name, size in shared_iscsi_luns.items()}
+    expected_guest_ids: dict[str, str] = {}
+    for vm in vms:
+        guest_ids = windows_lun_ids(vm=vm, lun_sizes=lun_sizes)
+        expected_guest_ids = expected_guest_ids or guest_ids
+        assert guest_ids == expected_guest_ids, (
+            f"{vm.name}: expected Windows disk identities {expected_guest_ids}, got {guest_ids}"
+        )
+    return expected_guest_ids
+
+
+def verify_lun_reservation(
+    vm: VirtualMachineForTests, lun_name: str, admin_client: DynamicClient, utility_pods: list[Pod]
+) -> None:
+    """Verify the active reservation against the keys registered on the same multipath device.
+
+    Args:
+        vm: Cluster member with the LUN attached.
+        lun_name: Shared PVC name used as the libvirt disk alias.
+        admin_client: Client for launcher and worker inspection.
+        utility_pods: Worker pods with access to the host's multipath tools.
+    """
+    node_name, major, minor = _get_vm_lun_device(vm=vm, lun_name=lun_name, admin_client=admin_client)
+    worker = Node(client=admin_client, name=node_name)
+    executor = ExecCommandOnPod(utility_pods=utility_pods, node=worker)
+    device = f"/dev/block/{major}:{minor}"
+    context = f"{vm.name} on {node_name}, LUN {lun_name} ({device})"
+    keys = executor.exec(command=READ_KEYS_COMMAND.format(device=device))
+    registrations = {int(key, base=16) for key in findall(pattern=REGISTERED_KEY_PATTERN, string=keys)}
+    assert registrations, f"{context}: no registered SCSI-3 PR keys, got {keys!r}"
+    reservation = executor.exec(command=READ_RESERVATION_COMMAND.format(device=device))
+    holder = search(pattern=RESERVATION_KEY_PATTERN, string=reservation)
+    assert holder, f"{context}: no active SCSI-3 reservation, got {reservation!r}"
+    key = int(holder[1], base=16)
+    assert key and key in registrations, f"{context}: holder {key:#x} is not a registered key, got {keys!r}"
+
+
+def reboot_into_domain(vm: VirtualMachineForTests, readiness_check: str) -> None:
+    """Apply the domain change and wait for AD to become available after SSH.
+
+    Args:
+        vm: Guest using the suite's Windows administrator account.
+        readiness_check: Read-only PowerShell check for the guest's role in the domain.
+    """
+    guest_reboot(vm=vm, os_type=OS_FLAVOR_WINDOWS)
+    vm.username = f"{DOMAIN_NETBIOS}\\{vm.username}"
+    wait_for_running_vm(vm=vm, ssh_timeout=TIMEOUT_30MIN)
+    for _ in TimeoutSampler(
+        wait_timeout=TIMEOUT_10MIN,
+        sleep=TIMEOUT_10SEC,
+        func=run_powershell_commands,
+        ssh_exec=vm.ssh_exec,
+        script=readiness_check,
+        exceptions_dict={RuntimeError: []},
+        print_func_args=False,
+    ):
+        return
